@@ -144,12 +144,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     // 再 return 不会有人替你转交。表现就是详情页里点开网址后，
     // 返回箭头/手势连按好几次才有反应，或者干脆退不动。
     final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    // 根 route 不是当前 route，说明顶上有子页面。这时这一颗返回键
+    // 属于子页面，根这一层绝不能参与「双击退出」的判定——
+    // 否则子页面刚 pop 掉、事件冒泡上来，就会在 2 秒窗口内命中
+    // 双击逻辑，把整个 App 一起关掉（实测：视频页按一次返回直接回桌面）。
+    final hasChildRoute = route?.isCurrent == false;
     if (navigator.canPop()) {
       // 用 maybePop 而不是 pop：根这一层不该替子页面做决定。
       // 内置浏览器页/播放器页自己也有 PopScope(canPop:false)，
       // 它们需要先退 WebView 历史，退到底才真正关页面。
       // 这里直接 pop 会绕过它们的 PopScope，一按就整页关掉。
       unawaited(navigator.maybePop());
+      // 子页面参与了这一颗返回键，双击计时应从头算。
+      _lastBackPressedAt = null;
+      return;
+    }
+    if (hasChildRoute) {
+      // 子页面把事件冒泡上来了，但它自己还没退完。不接管，也不计时。
+      _lastBackPressedAt = null;
       return;
     }
     final now = DateTime.now();

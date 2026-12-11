@@ -158,6 +158,57 @@ class McpTools {
       run: _getPost,
     ),
     McpTool(
+      name: 'forum_my_threads',
+      title: '我发布的主题',
+      description: '列出当前登录账号发过的主题，按发帖时间倒序分页。不用知道 uid，服务端按登录态取。',
+      inputSchema: const <String, dynamic>{
+        'type': 'object',
+        'properties': <String, dynamic>{
+          'page': <String, dynamic>{
+            'type': 'integer',
+            'description': '页码，从 1 开始，默认 1',
+            'minimum': 1,
+          },
+        },
+        'additionalProperties': false,
+      },
+      run: _myThreads,
+    ),
+    McpTool(
+      name: 'forum_my_replies',
+      title: '我的回复',
+      description: '列出当前登录账号发过的回复，按时间倒序分页。',
+      inputSchema: const <String, dynamic>{
+        'type': 'object',
+        'properties': <String, dynamic>{
+          'page': <String, dynamic>{
+            'type': 'integer',
+            'description': '页码，从 1 开始，默认 1',
+            'minimum': 1,
+          },
+        },
+        'additionalProperties': false,
+      },
+      run: _myReplies,
+    ),
+    McpTool(
+      name: 'forum_my_favorites',
+      title: '我的收藏',
+      description: '列出当前登录账号收藏的主题，分页。',
+      inputSchema: const <String, dynamic>{
+        'type': 'object',
+        'properties': <String, dynamic>{
+          'page': <String, dynamic>{
+            'type': 'integer',
+            'description': '页码，从 1 开始，默认 1',
+            'minimum': 1,
+          },
+        },
+        'additionalProperties': false,
+      },
+      run: _myFavorites,
+    ),
+    McpTool(
       name: 'forum_search',
       title: '搜索帖子',
       description: '按关键词搜索主题，可选限定版块。返回 tid、标题、作者与摘要。',
@@ -544,12 +595,52 @@ class McpTools {
     };
   }
 
+  /// 我的主题 / 我的回复 / 我的收藏共用的列表返回格式。
+  ///
+  /// 三者都是「一页 ThreadSummary」，AI 需要的是 tid 好接着读详情，
+  /// 所以统一成和 forum_search 一样的形状，不另造结构。
+  Object _personalListResult({
+    required String kind,
+    required int page,
+    required List<ThreadSummary> threads,
+  }) =>
+      <String, Object?>{
+        'kind': kind,
+        'page': page,
+        'count': threads.length,
+        'threads': <Object?>[for (final t in threads) _summary(t)],
+      };
+
+  Future<Object?> _myThreads(Map<String, dynamic> args) async {
+    final page = _int(args['page'], fallback: 1).clamp(1, 50);
+    final list = await _repo.fetchMyThreads(page: page);
+    return _personalListResult(kind: 'my_threads', page: page, threads: list);
+  }
+
+  Future<Object?> _myReplies(Map<String, dynamic> args) async {
+    final page = _int(args['page'], fallback: 1).clamp(1, 50);
+    final list = await _repo.fetchMyReplies(page: page);
+    return _personalListResult(kind: 'my_replies', page: page, threads: list);
+  }
+
+  Future<Object?> _myFavorites(Map<String, dynamic> args) async {
+    final page = _int(args['page'], fallback: 1).clamp(1, 50);
+    final list = await _repo.fetchMyFavorites(page: page);
+    return _personalListResult(kind: 'my_favorites', page: page, threads: list);
+  }
+
   Future<Object?> _search(Map<String, dynamic> args) async {
     final keyword = _str(args['keyword']);
     if (keyword.isEmpty) throw const McpToolException('keyword 不能为空');
     final fid = _int(args['fid']);
     final page = _int(args['page'], fallback: 1).clamp(1, 50);
-    final threads = await _repo.search(keyword, fid: fid, page: page);
+    // 一次只取这一页。
+    //
+    // 仓库的 search 默认 maxPages=10，会从第 page 页往后连抓 10 页再合并，
+    // 于是不管传 page 几都返回 100 条，且与相邻页大面积重叠——
+    // 实测 page1 与 page2 的 100 条里 90 条相同，分页等于没做。
+    // MCP 侧要的是「一页一页翻」，所以这里把 maxPages 压到 1。
+    final threads = await _repo.search(keyword, fid: fid, page: page, maxPages: 1);
     return <String, Object?>{
       'keyword': keyword,
       'fid': fid,

@@ -158,86 +158,96 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
 
   Future<void> _back() async {
     if (!mounted) return;
-    _backAttempts++;
-    // 硬兜底：同一个页面连按 3 次返回还在，说明整条 async 链路有东西
-    // 卡住了（平台通道不回应、canGoBack 挂着、重定向死循环）。
-    // 这时候必须无条件放人走，不能把用户关在这个页面里。
-    if (_backAttempts >= 3) {
-      if (mounted) Navigator.of(context).pop();
-      return;
-    }
-    final controller = _controller;
-    if (controller != null) {
+    // 防重入：canGoBack 有 400ms 等待窗口，这段时间里连按会产生多个并发
+    // 回调，每个都走到 pop()，一次点击就能退掉多层页面。
+    if (_backBusy) return;
+    _backBusy = true;
+    try {
+      _backAttempts++;
+      // 硬兜底：同一个页面连按 3 次返回还在，说明整条 async 链路有东西
+      // 卡住了（平台通道不回应、canGoBack 挂着、重定向死循环）。
+      // 这时候必须无条件放人走，不能把用户关在这个页面里。
+      if (_backAttempts >= 3) {
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      final controller = _controller;
+      if (controller == null) {
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
       final canGoBack = await _canGoBackSafe(controller);
       if (!mounted) return;
-      if (canGoBack) {
-        // 先记下当前地址，退完等它真的变了再判断落地结果。
-        var before = '';
+      if (!canGoBack) {
+        Navigator.of(context).pop();
+        return;
+      }
+      // 先记下当前地址，退完等跳转链走完再判断落地结果。
+      var before = '';
+      try {
+        before = (await controller.getUrl())?.toString() ?? '';
+      } catch (_) {
+        before = '';
+      }
+      try {
+        await controller.goBack();
+      } catch (_) {
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      // goBack() 只保证「指令已交给 WebView」，不保证导航完成。
+      // 这里必须等跳转链彻底走完再看最终地址——云盘分享页这类站点，
+      // 后退会先落到一个 302 节点又被弹回原页，中途读到的地址是那个
+      // 中间节点。之前一读到「地址变了」就 break，正好被这个中间态骗过，
+      // 闭环识别彻底失效，用户按一次返回看到一瞬 loading 然后原地不动。
+      var landed = before;
+      var stable = 0;
+      for (var i = 0; i < 25; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        if (!mounted) return;
+        var now = landed;
         try {
-          before = (await controller.getUrl())?.toString() ?? '';
+          now = (await controller.getUrl())?.toString() ?? landed;
         } catch (_) {
-          before = '';
+          // 读不到就沿用上一次的结果，别把 landed 清空。
         }
-        try {
-          await controller.goBack();
-        } catch (_) {
-          if (mounted) Navigator.of(context).pop();
-          return;
-        }
-        // goBack() 只保证「指令已交给 WebView」，不保证导航完成。
-        // 这里必须等跳转链彻底走完再看最终地址——云盘分享页这类站点，
-        // 后退会先落到一个 302 节点又被弹回原页，中途读到的地址是那个
-        // 中间节点。之前一读到「地址变了」就 break，正好被这个中间态骗过，
-        // 闭环识别彻底失效，用户按一次返回看到一瞬 loading 然后原地不动。
-        var landed = before;
-        var stable = 0;
-        for (var i = 0; i < 25; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 60));
-          if (!mounted) return;
-          var now = landed;
-          try {
-            now = (await controller.getUrl())?.toString() ?? landed;
-          } catch (_) {
-            // 读不到就沿用上一次的结果，别把 landed 清空。
-          }
-          if (_sameDocument(now, before) == false) {
-            // 真的换页了，再看它稳不稳定。
-            if (now == landed) {
-              stable++;
-              if (stable >= 3) {
-                landed = now;
-                break;
-              }
-            } else {
-              stable = 0;
+        if (!_sameDocument(now, before)) {
+          // 真的换页了，再看它稳不稳定。
+          if (now == landed) {
+            stable++;
+            if (stable >= 3) {
+              landed = now;
+              break;
             }
           } else {
             stable = 0;
           }
-          landed = now;
+        } else {
+          stable = 0;
         }
-        if (!mounted) return;
-        // 等完整条跳转链，最终还停在同一个文档里 —— 说明这次「后退」
-        // 只是同一页内的 hash / query 变化，或者被站点重定向弹回原处，
-        // 用户看到的界面根本没动。这种情况立刻关页面，不能再让他对着
-        // 一个不动的屏幕反复按：canGoBack 在这里恒为 true（那条历史永远在），
-        // 一按就是「闪一下 loading、原地不动」。
-        //
-        // before 为空说明压根没读到起始地址，这时候「没变化」不可信，
-        // 不能凭它关页面，否则会把正常站点误关。
-        if (before.isNotEmpty && _sameDocument(landed, before)) {
-          Navigator.of(context).pop();
-          return;
-        }
-        // about:blank 是 WebView 的空起点，不是用户想看的页面。
-        // 退到这儿等于白屏，直接关页面才算真正「退出去」。
-        if (landed.startsWith('about:')) {
-          Navigator.of(context).pop();
-        }
+        landed = now;
+      }
+      if (!mounted) return;
+      // 等完整条跳转链，最终还停在同一个文档里 —— 说明这次「后退」
+      // 只是同一页内的 hash / query 变化，或者被站点重定向弹回原处，
+      // 用户看到的界面根本没动。这种情况立刻关页面，不能再让他对着
+      // 一个不动的屏幕反复按：canGoBack 在这里恒为 true（那条历史永远在），
+      // 一按就是「闪一下 loading、原地不动」。
+      //
+      // before 为空说明压根没读到起始地址，这时候「没变化」不可信，
+      // 不能凭它关页面，否则会把正常站点误关。
+      if (before.isNotEmpty && _sameDocument(landed, before)) {
+        Navigator.of(context).pop();
         return;
       }
+      // about:blank 是 WebView 的空起点，不是用户想看的页面。
+      // 退到这儿等于白屏，直接关页面才算真正「退出去」。
+      if (landed.startsWith('about:')) {
+        Navigator.of(context).pop();
+      }
+    } finally {
+      _backBusy = false;
     }
-    if (mounted) Navigator.of(context).pop();
   }
 
   @override

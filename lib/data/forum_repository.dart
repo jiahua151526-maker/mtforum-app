@@ -132,6 +132,13 @@ class ForumRepository {
     _ensureOk(result);
     final doc = parser.parse(result.body);
     final categories = <ForumCategory>[];
+    // 同一个 fid 会在多个分组里重复出现：站点把《我关注的》排在第一位，
+    // 而那个分组里版块名没配好时直接吐模板占位文字「暂无版块简介，请到后台添加」，
+    // 于是 fid=44 既是「暂无版块简介…」又是「综合交流」，MCP 侧拿到的
+    // 版块表里同名同 id 各一条，AI 选版块时会被这一条带偏。
+    // 这里按 fid 全局去重，并且丢掉占位名——先出现的分组若名字是占位符，
+    // 让位给后面名字正常的那条。
+    final seen = <int, int>{}; // fid -> categories 下标
     for (final group in doc.querySelectorAll('.comiis_forumlist')) {
       final title = _clean(group.querySelector('h2 a')?.text ?? group.querySelector('h2')?.text ?? '');
       final boards = <ForumBoard>[];
@@ -143,12 +150,30 @@ class ForumRepository {
         final badge = _clean(a.querySelector('em span')?.text ?? '');
         final name = _clean(a.querySelector('p')?.text ?? img?.attributes['alt'] ?? '');
         if (name.isEmpty) continue;
-        boards.add(ForumBoard(
+        final board = ForumBoard(
           fid: fid,
           name: name,
           icon: _absolute(img?.attributes['src']),
           todayPosts: int.tryParse(badge) ?? 0,
-        ));
+        );
+        final existing = seen[fid];
+        if (existing != null) {
+          // 已经收过这个 fid：只有当前这条名字更正常时才替换。
+          final list = categories[existing].boards;
+          final index = list.indexWhere((b) => b.fid == fid);
+          if (index >= 0 && _isPlaceholderBoardName(list[index].name) && !_isPlaceholderBoardName(name)) {
+            list[index] = board;
+          }
+          continue;
+        }
+        if (_isPlaceholderBoardName(name)) {
+          // 占位名先记着，等后面出现真名再替换；实在没有真名就在收尾时剔掉。
+          seen[fid] = categories.length;
+          boards.add(board);
+          continue;
+        }
+        seen[fid] = categories.length;
+        boards.add(board);
       }
       if (boards.isNotEmpty) {
         categories.add(ForumCategory(
@@ -157,8 +182,21 @@ class ForumRepository {
         ));
       }
     }
-    return categories;
+    // 收尾：占位名如果自始至终没被真名替换掉，直接剔除，别让 AI 看到。
+    final cleaned = <ForumCategory>[];
+    for (final category in categories) {
+      final boards = category.boards
+          .where((board) => !_isPlaceholderBoardName(board.name))
+          .toList();
+      if (boards.isEmpty) continue;
+      cleaned.add(ForumCategory(name: category.name, boards: boards));
+    }
+    return cleaned;
   }
+
+  /// 站点没配版块简介时模板会原样输出这句占位文字。
+  static bool _isPlaceholderBoardName(String name) =>
+      name.contains('暂无版块简介') || name.contains('请到后台添加');
 
   // ---------------------------------------------------------------- 详情
 
@@ -258,6 +296,11 @@ class ForumRepository {
       final post = _parsePost(el, posts.length + 1);
       if (post != null) posts.add(post);
     }
+    // 楼主是谁跟「这一页有没有主题正文」无关。
+    // 以前 `ThreadDetail.author` 直接取 `posts.first.author`，第 2 页起
+    // 首条是普通回复，于是版块信息里的作者变成了第一个回帖人，
+    // MCP 返回的 author 也跟着错。
+    final opener = _threadOpenerOf(doc, posts: posts, isFirstPage: currentPage == 1);
     // 只有主题第一页、正常正序且未筛选作者时，首条才是主题正文。
     // 每页解析时 floor 都从 1 重新计数，不能据此把后续页面第一条回复误标为正文。
     final hasThreadOpener = currentPage == 1 && !orderDesc && authorId == null;
@@ -281,7 +324,12 @@ class ForumRepository {
       fixFloorsForPinnedReplies(posts);
     }
     // 站点没给出楼号时，按显示顺序补一个，跳过置顶占用的楼号。
-    if (hasThreadOpener) {
+    // 第 2 页起起点是「本页前面已经有多少楼 + 1」，不能从 2 重来——
+    // 原来每页都从 2 编号，第 2 页第 1 条回复被叫成「2 楼」，
+    // 而它其实是第 11 楼，AI 按楼层定位永远找不到人。
+    if (currentPage > 1) {
+      _renumberPageFloors(posts, page: currentPage, perPage: AppConfig.postsPerPage);
+    } else if (hasThreadOpener) {
       final usedFloors = posts.where((p) => p.hasSiteFloor || p.isPinned).map((p) => p.floor).toSet();
       var nextFloor = 2;
       for (var i = 0; i < posts.length; i++) {
@@ -337,8 +385,8 @@ class ForumRepository {
       title: title,
       fid: fid,
       boardName: boardName,
-      author: posts.isNotEmpty ? posts.first.author : '',
-      time: posts.isNotEmpty ? posts.first.time : '',
+      author: opener.author,
+      time: opener.time,
       views: 0,
       replies: math.max(0, total - 1),
       posts: posts,
@@ -368,6 +416,52 @@ class ForumRepository {
       kickVotes: int.tryParse(kickLabel?.group(1) ?? '') ?? 0,
       kickLimit: int.tryParse(kickLabel?.group(2) ?? '') ?? 5,
     );
+  }
+
+  /// 取主题楼主（作者名 + 发帖时间）。
+  ///
+  /// 第 1 页正常正序时首条就是主题正文，直接用它最准。其余情况
+  /// （第 2 页及以后、倒序、按作者筛选）列表里没有主题正文，
+  /// 只能从页面顶部的主题信息区取——Discuz 触屏模板在 `#thread_subject`
+  /// 附近会给出作者链接，桌面模板则在 `h1` 后的作者块。
+  ///
+  /// 取不到就返回空串，不回退到「第一个回帖人」：错误的值比空值更害人，
+  /// 空值调用方还能自己判断。
+  static ({String author, String time}) _threadOpenerOf(
+    Document doc, {
+    required List<ForumPost> posts,
+    required bool isFirstPage,
+  }) {
+    if (isFirstPage && posts.isNotEmpty) {
+      return (author: posts.first.author, time: posts.first.time);
+    }
+    const authorSelectors = <String>[
+      '#thread_subject',
+      '.comiis_ptit',
+      '.thread_title',
+      '.comiis_threadtitle',
+      'h1',
+      'h2',
+    ];
+    for (final selector in authorSelectors) {
+      final node = doc.querySelector(selector);
+      if (node == null) continue;
+      final author = _clean(
+        node.querySelector('a[href*="uid="]')?.text ??
+            node.attributes['data-author'] ??
+            '',
+      );
+      if (author.isEmpty) continue;
+      final time = _clean(
+        node.querySelector('time, .xg1, .by, .comiis_time')?.text ?? '',
+      );
+      return (author: author, time: time);
+    }
+    // 主题信息区结构又变了的话，退一步读 <meta name="author">。
+    final metaAuthor = _clean(
+      doc.querySelector('meta[name=author]')?.attributes['content'] ?? '',
+    );
+    return (author: metaAuthor, time: '');
   }
 
   /// 页面上标着「当前是第几页」的节点。
@@ -562,6 +656,31 @@ class ForumRepository {
       );
       taken.add(next);
       next++;
+    }
+  }
+
+  /// 给「第 2 页及之后」的楼层补绝对楼号。
+  ///
+  /// Discuz 每页只渲染本页 10 楼，页面里不带「这是第几楼」的绝对信息，
+  /// `_parsePost` 只能从 1 开始数。结果是第 2 页第一条被标成 1 楼，
+  /// 而它实际是这个主题的第 11 楼——`forum_get_post` 按 pid 取到的楼
+  /// 也会显示成 1 楼，MCP 侧完全没法定位。
+  ///
+  /// 这里按「页起点 + 页内序号」补算：第 n 页的第 i 条 = (n-1)*每页条数 + i。
+  /// 站点若给出了明确楼号（置顶回复的「来自N#」）则以站点为准。
+  static void _renumberPageFloors(
+    List<ForumPost> posts, {
+    required int page,
+    required int perPage,
+  }) {
+    if (posts.isEmpty) return;
+    final base = (page - 1) * perPage;
+    var seq = 0;
+    for (var i = 0; i < posts.length; i++) {
+      seq++;
+      final post = posts[i];
+      if (post.hasSiteFloor && post.floor > 0) continue;
+      posts[i] = post.copyWith(floor: base + seq);
     }
   }
 
@@ -3026,6 +3145,37 @@ class ForumRepository {
   /// 我的回复（不带 uid，服务端自动取当前登录用户）。
   Future<List<ThreadSummary>> fetchMyReplies({int page = 1}) => fetchUserReplies(0, page: page);
 
+  /// 我的主题（不带 uid，服务端按登录态取）。
+  Future<List<ThreadSummary>> fetchMyThreads({int page = 1}) => fetchPersonalList(
+        'home.php',
+        query: {
+          'mod': 'space',
+          'do': 'thread',
+          'view': 'me',
+          'mobile': '2',
+          'page': '$page',
+        },
+      );
+
+  /// 我的收藏。
+  ///
+  /// Discuz 的收藏夹在 `home.php?mod=space&do=favorite&view=me`，
+  /// 触屏模板把条目渲染成和主题列表一样的结构，所以能直接复用
+  /// [_parseThreadList] / [_parseLooseThreads] 两套解析。
+  Future<List<ThreadSummary>> fetchMyFavorites({int page = 1}) async {
+    final result = await _http.get('home.php', query: {
+      'mod': 'space',
+      'do': 'favorite',
+      'view': 'me',
+      'mobile': '2',
+      'page': '$page',
+    });
+    _ensureOk(result);
+    var list = _parseThreadList(result.body);
+    if (list.isEmpty) list = _parseLooseThreads(result.body);
+    return list;
+  }
+
   /// 从他人主页的关注操作入口识别当前登录账号是否已关注该用户。
   /// Discuz/Comiis 会按状态输出「取消关注」入口或关注状态按钮；未登录时保持 false。
   bool _isFollowingOnProfile(Document doc, String html, int uid) {
@@ -4015,11 +4165,17 @@ class ForumRepository {
     final raw = _clean(body.text);
     if (raw.isEmpty || raw.length > 1200) return null;
 
-    final time = _clean(row
+    var time = _clean(row
             .querySelector('time, .notice-list-time, .ntc_time, .comiis_notice_time, '
                 '.time, .dateline, .xg1, .grey')
             ?.text ??
         '');
+    // 上面那串 class 是桌面模板的写法，触屏模板经常把时间直接铺在行里
+    // （裸 <span>、甚至只有纯文本），按 class 找必然落空——实测 27 条提醒
+    // 的 time 全是空串。这里补一层正则兜底，从整行文本里抠时间。
+    if (time.isEmpty) {
+      time = _noticeTimeFromText(raw);
+    }
 
     var tid = 0;
     var pid = 0;
@@ -4100,7 +4256,10 @@ class ForumRepository {
 
     return NoticeItem(
       title: title,
-      text: '',
+      // 正文 = 整行去掉标题、时间、以及「查看」这类操作词之后剩下的部分。
+      // 原来这里写死空串，导致 MCP / 提醒列表永远拿不到正文——
+      // 27 条提醒全是只有标题的空壳，AI 读了也不知道发生了什么。
+      text: _noticeBodyText(raw: raw, title: title, time: time),
       time: time,
       url: _absolute(url),
       kind: view,
@@ -4111,6 +4270,51 @@ class ForumRepository {
       unread: unread,
       target: target,
     );
+  }
+
+  /// 从提醒行里抠时间。
+  ///
+  /// 触屏模板常见三种写法：`2026-12-11 10:04`、`12-11 10:04`、`3 小时前`。
+  /// 桌面模板带 `.xg1` 之类的 class，触屏模板经常什么 class 都没有，
+  /// 只能按文本形状认。返回空串表示这条确实没有时间，不是解析失败。
+  static String _noticeTimeFromText(String raw) {
+    final absolute = RegExp(
+      r'\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?'
+      r'|\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}',
+    ).firstMatch(raw);
+    if (absolute != null) return absolute.group(0)!.trim();
+    final relative = RegExp(
+      r'\d+\s*(?:秒|分钟|分|小时|天|周|个月)前'
+      r'|刚刚|昨天\s*\d{1,2}:\d{2}|前天\s*\d{1,2}:\d{2}',
+    ).firstMatch(raw);
+    return relative?.group(0)?.trim() ?? '';
+  }
+
+  /// 提醒正文 = 整行文本去掉标题、时间、操作词之后的剩余部分。
+  ///
+  /// 只做「减法」不做「重解析」：提醒模板各家差异极大，逐个抠子节点
+  /// 只会越抠越漏。原文已经有了，把已知的几块切掉剩下的就是内容。
+  static String _noticeBodyText({
+    required String raw,
+    required String title,
+    required String time,
+  }) {
+    var text = raw;
+    if (time.isNotEmpty) text = text.replaceFirst(time, ' ');
+    if (title.isNotEmpty) {
+      // 标题可能出现在行首也可能在行尾，两处都切一次。
+      final index = text.indexOf(title);
+      if (index >= 0) {
+        text = text.substring(0, index) + text.substring(index + title.length);
+      }
+    }
+    for (final noise in _noticeNoiseLabels) {
+      text = text.replaceAll(noise, ' ');
+    }
+    text = _clean(text);
+    // 减去标题后只剩标点 / 单个字，说明这条提醒本来就没有额外内容。
+    if (text.replaceAll(RegExp(r'[^\w\u4e00-\u9fa5]'), '').length < 2) return '';
+    return text;
   }
 
   /// 去掉行尾重复出现的「查看」等操作文字。

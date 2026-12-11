@@ -467,6 +467,8 @@ class McpServer extends ChangeNotifier {
 
     final started = DateTime.now();
     try {
+      // 全局限流：串行化 + 最小间隔，见 _throttle 的注释。
+      await _throttle(write: tool.write);
       final result = await tool.run(args).timeout(const Duration(seconds: 60));
       final elapsed = DateTime.now().difference(started).inMilliseconds;
       _record(McpLogEntry(
@@ -489,6 +491,9 @@ class McpServer extends ChangeNotifier {
         detail: '$error',
       ));
       return _rpcOk(id, _toolResult('$error', isError: true));
+    } finally {
+      // 闸门必须在这里交出去，否则一次异常就会把后续所有调用永久卡死。
+      _release();
     }
   }
 
@@ -499,6 +504,41 @@ class McpServer extends ChangeNotifier {
         ],
         'isError': isError,
       };
+
+  /// 工具调用串行化 + 最小间隔。
+  ///
+  /// 两层作用：
+  /// 1. 同一时刻只允许一条调用真正打站点（`_busy` 挡并发），
+  /// 2. 两次调用之间至少隔一段（读 300ms / 写 1200ms）。
+  ///
+  /// 为什么需要：每个工具背后都是一次真实站点请求，`forum_get_post`
+  /// 找不到楼时最多扫 8 页。客户端批量并发调用时十几秒就能打出几十个请求，
+  /// 那是站点风控最敏感的形状，也容易把登录态顶掉。
+  Future<void> _throttle({required bool write}) async {
+    // 排队：有人正在跑就等，直到它把闸门打开。
+    while (_busy) {
+      await _idle.future;
+    }
+    _busy = true;
+    _idle = Completer<void>();
+    final last = _lastFinishedAt;
+    if (last != null) {
+      final gap = Duration(milliseconds: write ? 1200 : 300);
+      final wait = gap - DateTime.now().difference(last);
+      if (wait > Duration.zero) await Future<void>.delayed(wait);
+    }
+  }
+
+  /// 调用结束后必须调用，把闸门交出去。
+  void _release() {
+    _lastFinishedAt = DateTime.now();
+    _busy = false;
+    if (!_idle.isCompleted) _idle.complete();
+  }
+
+  bool _busy = false;
+  Completer<void> _idle = Completer<void>()..complete();
+  DateTime? _lastFinishedAt;
 
   String _stringify(Object? result) {
     if (result == null) return 'ok';
