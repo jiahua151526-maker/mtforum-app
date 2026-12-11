@@ -76,6 +76,17 @@ class _PostHtmlViewState extends State<PostHtmlView> {
   final List<GestureRecognizer> _recognizers = <GestureRecognizer>[];
   List<Widget>? _cache;
 
+  /// 上一次打开链接的时刻，用来给「同一次点击」去重。
+  ///
+  /// 正文里的链接会同时在多个 span 上挂点击回调（一行一个 span，跨行的
+  /// 长链接首尾各命中一次；`<a>` 和自动识别的裸文本也会各自挂一份）。
+  /// 一次真实点击能被命中两次，于是 push 出两层内置浏览器 —— 用户按一次
+  /// 返回只关掉最上面那层，底下那层还在，看起来就是「返回不了」。
+  DateTime? _lastLinkOpenAt;
+
+  /// 上一次打开的链接，配合 [_lastLinkOpenAt] 做同目标去重。
+  String? _lastOpenUrl;
+
   /// 正文按块分批上屏，见 [_blocksPerChunk]。
   List<List<Widget>>? _chunks;
   int _visibleChunks = 1;
@@ -1671,9 +1682,22 @@ class _PostHtmlViewState extends State<PostHtmlView> {
   }
 
   Future<void> _openLink(BuildContext context, String url) async {
+    // 同一次点击可能被命中两次（见 _lastLinkOpenAt 的注释）。
+    // 这里只做「同一目标短时间去重」，比对的是地址而不是时间窗，
+    // 因为下面 _lookupTid 可能要发一次网络请求，时间窗会过期。
+    final last = _lastOpenUrl;
+    final lastAt = _lastLinkOpenAt;
+    if (last == url &&
+        lastAt != null &&
+        DateTime.now().difference(lastAt) < const Duration(seconds: 2)) {
+      return;
+    }
+
     // 视频链接统一进应用内播放，不再丢给系统浏览器。
     final video = parseVideoLink(url);
     if (video != null) {
+      _lastOpenUrl = url;
+      _lastLinkOpenAt = DateTime.now();
       _openVideo(context, video);
       return;
     }
@@ -1724,6 +1748,9 @@ class _PostHtmlViewState extends State<PostHtmlView> {
           ?.showSnackBar(SnackBar(content: Text('链接不完整，无法打开：$url')));
       return;
     }
+    if (!mounted) return;
+    _lastOpenUrl = url;
+    _lastLinkOpenAt = DateTime.now();
     Navigator.of(context)
         .push(appRoute(builder: (_) => InternalBrowserPage(url: url)));
   }
