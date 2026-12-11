@@ -27,6 +27,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   String? _error;
   InAppWebViewController? _controller;
 
+  /// 本页累计按了几次返回。超过阈值直接关页面，兜住异步链路卡死。
+  int _backAttempts = 0;
+
   /// 播放器页面用移动端 Chrome UA：论坛自定义 UA 会被视频站当成爬虫挡掉。
   static const String _playerUserAgent =
       'Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
@@ -87,14 +90,23 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   /// 跳转时不刷新，会失同步。和内置浏览器页同一套处理。
   Future<void> _back() async {
     if (!mounted) return;
+    _backAttempts++;
+    // 兜底：异步链路卡住时不能把用户锁在播放器里。
+    if (_backAttempts >= 3) {
+      if (mounted) Navigator.of(context).pop();
+      return;
+    }
     final controller = _controller;
     if (controller != null) {
       var canGoBack = false;
       try {
-        canGoBack = await controller.canGoBack();
+        canGoBack = await controller
+            .canGoBack()
+            .timeout(const Duration(milliseconds: 400), onTimeout: () => false);
       } catch (_) {
         canGoBack = false;
       }
+      if (!mounted) return;
       if (canGoBack) {
         try {
           await controller.goBack();

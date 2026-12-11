@@ -31,6 +31,12 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
   String? _errorText;
   final Set<String> _activeDownloads = <String>{};
 
+  /// 连续「按了返回但页面没动」的次数。用来防止卡在重定向节点上。
+  int _stuckBacks = 0;
+
+  /// 本页累计按了几次返回。超过阈值就直接关页面，兜住异步链路卡死。
+  int _backAttempts = 0;
+
   @override
   void initState() {
     super.initState();
@@ -119,17 +125,54 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
     }
   }
 
+  /// 问 WebView「还能不能后退」，问不出来就当不能。
+  ///
+  /// 这是整条返回链路最脆弱的一环：`canGoBack()` 是异步的平台通道调用，
+  /// 只要它卡住（插件在部分机型/部分导航状态下会挂着不返回）或抛异常，
+  /// 调用方 `await` 在上面就永远走不到后面的 `pop()`——
+  /// 表现正是「返回箭头和系统返回键按了都没反应，页面像冻住」。
+  /// 加超时把它变成有界操作，问不出来就按「退到底」处理，至少能出去。
+  Future<bool> _canGoBackSafe(InAppWebViewController controller) async {
+    try {
+      return await controller.canGoBack().timeout(
+        const Duration(milliseconds: 400),
+        onTimeout: () => false,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 两个地址是不是「同一个文档」。
+  ///
+  /// 只比协议+主机+路径+查询串，忽略 `#` 片段。云盘分享这类 SPA 全站在
+  /// 一个文档里用 hash 路由，后退一次只会改片段，界面照旧——把它当成
+  /// 「真退了一层」就会让用户以为返回键坏了。
+  static bool _sameDocument(String a, String b) {
+    final ua = Uri.tryParse(a);
+    final ub = Uri.tryParse(b);
+    if (ua == null || ub == null) return a == b;
+    return ua.scheme == ub.scheme &&
+        ua.host == ub.host &&
+        ua.port == ub.port &&
+        ua.path == ub.path &&
+        ua.query == ub.query;
+  }
+
   Future<void> _back() async {
     if (!mounted) return;
+    _backAttempts++;
+    // 硬兜底：同一个页面连按 3 次返回还在，说明整条 async 链路有东西
+    // 卡住了（平台通道不回应、canGoBack 挂着、重定向死循环）。
+    // 这时候必须无条件放人走，不能把用户关在这个页面里。
+    if (_backAttempts >= 3) {
+      if (mounted) Navigator.of(context).pop();
+      return;
+    }
     final controller = _controller;
     if (controller != null) {
-      // 每次按下都现查，不信缓存。缓存一旦失同步就会变成「退不动」。
-      var canGoBack = false;
-      try {
-        canGoBack = await controller.canGoBack();
-      } catch (_) {
-        canGoBack = false;
-      }
+      final canGoBack = await _canGoBackSafe(controller);
+      if (!mounted) return;
       if (canGoBack) {
         // 先记下当前地址，退完等它真的变了再判断落地结果。
         var before = '';
@@ -145,23 +188,51 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
           return;
         }
         // goBack() 只保证「指令已交给 WebView」，不保证导航完成。
-        // 立刻 getUrl() 读到的是旧地址，会让 about:blank 判断失效。
+        // 这里必须等跳转链彻底走完再看最终地址——云盘分享页这类站点，
+        // 后退会先落到一个 302 节点又被弹回原页，中途读到的地址是那个
+        // 中间节点。之前一读到「地址变了」就 break，正好被这个中间态骗过，
+        // 闭环识别彻底失效，用户按一次返回看到一瞬 loading 然后原地不动。
         var landed = before;
-        for (var i = 0; i < 8; i++) {
+        var stable = 0;
+        for (var i = 0; i < 25; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 60));
           if (!mounted) return;
+          var now = landed;
           try {
-            landed = (await controller.getUrl())?.toString() ?? landed;
+            now = (await controller.getUrl())?.toString() ?? landed;
           } catch (_) {
             // 读不到就沿用上一次的结果，别把 landed 清空。
           }
-          if (landed.isNotEmpty && landed != before) break;
+          if (_sameDocument(now, before) == false) {
+            // 真的换页了，再看它稳不稳定。
+            if (now == landed) {
+              stable++;
+              if (stable >= 3) {
+                landed = now;
+                break;
+              }
+            } else {
+              stable = 0;
+            }
+          } else {
+            stable = 0;
+          }
+          landed = now;
         }
         if (!mounted) return;
+        // 等完整条跳转链，最终还停在同一个文档里 —— 说明这次「后退」
+        // 只是同一页内的 hash / query 变化，或者被站点重定向弹回原处，
+        // 用户看到的界面根本没动。这种情况立刻关页面，不能再让他对着
+        // 一个不动的屏幕反复按：canGoBack 在这里恒为 true（那条历史永远在），
+        // 一按就是「闪一下 loading、原地不动」。
+        if (_sameDocument(landed, before)) {
+          _stuckBacks++;
+          Navigator.of(context).pop();
+          return;
+        }
+        _stuckBacks = 0;
         // about:blank 是 WebView 的空起点，不是用户想看的页面。
         // 退到这儿等于白屏，直接关页面才算真正「退出去」。
-        // 只有确认读到 about: 才这么判——读不到地址时宁可停在这一页，
-        // 也不能凭空把页面关掉。
         if (landed.startsWith('about:')) {
           Navigator.of(context).pop();
         }
@@ -322,6 +393,9 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
                   _title = (title?.trim().isNotEmpty ?? false) ? title!.trim() : widget.title;
                   _loading = false;
                   _progress = 100;
+                  // 新页面加载成功，返回计数归零。
+                  _stuckBacks = 0;
+                  _backAttempts = 0;
                 });
               }
             },
