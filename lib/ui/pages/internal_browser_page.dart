@@ -31,9 +31,6 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
   String? _errorText;
   final Set<String> _activeDownloads = <String>{};
 
-  /// 连续「按了返回但页面没动」的次数。用来防止卡在重定向节点上。
-  int _stuckBacks = 0;
-
   /// 本页累计按了几次返回。超过阈值就直接关页面，兜住异步链路卡死。
   int _backAttempts = 0;
 
@@ -225,12 +222,13 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
         // 用户看到的界面根本没动。这种情况立刻关页面，不能再让他对着
         // 一个不动的屏幕反复按：canGoBack 在这里恒为 true（那条历史永远在），
         // 一按就是「闪一下 loading、原地不动」。
-        if (_sameDocument(landed, before)) {
-          _stuckBacks++;
+        //
+        // before 为空说明压根没读到起始地址，这时候「没变化」不可信，
+        // 不能凭它关页面，否则会把正常站点误关。
+        if (before.isNotEmpty && _sameDocument(landed, before)) {
           Navigator.of(context).pop();
           return;
         }
-        _stuckBacks = 0;
         // about:blank 是 WebView 的空起点，不是用户想看的页面。
         // 退到这儿等于白屏，直接关页面才算真正「退出去」。
         if (landed.startsWith('about:')) {
@@ -394,8 +392,7 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
                   _loading = false;
                   _progress = 100;
                   // 新页面加载成功，返回计数归零。
-                  _stuckBacks = 0;
-                  _backAttempts = 0;
+                            _backAttempts = 0;
                 });
               }
             },
