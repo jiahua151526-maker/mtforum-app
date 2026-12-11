@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../services/browse_history.dart';
 import '../../services/offline_thread_cache.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_config.dart';
 import '../../core/block_list.dart';
@@ -16,6 +15,7 @@ import '../../core/page_message.dart';
 import '../../core/native_bridge.dart';
 import '../../core/reply_notice.dart';
 import '../../core/thread_paging.dart';
+import '../../core/url_opener.dart';
 import '../../data/forum_repository.dart';
 import '../../data/models.dart';
 import '../../state/app_state.dart';
@@ -887,7 +887,7 @@ class _ThreadPageState extends State<ThreadPage> {
   }
 
   Future<void> _openInBrowser() async {
-    await launchUrl(Uri.parse(_link), mode: LaunchMode.externalApplication);
+    await UrlOpener.openExternal(context, _link);
   }
 
   void _copyFloor(ForumPost post) {

@@ -1,9 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/http_session.dart';
+import '../../core/url_opener.dart';
 import '../../data/models.dart';
 import '../../state/app_state.dart';
 import '../widgets/smart_image.dart';
@@ -101,7 +101,7 @@ class _SiteModulePageState extends State<SiteModulePage> {
       return;
     }
     if (!_isAction(href)) {
-      await launchUrl(Uri.parse(href), mode: LaunchMode.externalApplication);
+      await UrlOpener.openExternal(context, href);
       return;
     }
     final confirmed = await showGlassDialog<bool>(

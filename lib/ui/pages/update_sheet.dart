@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_config.dart';
 import '../../core/native_bridge.dart';
+import '../../core/url_opener.dart';
 import '../../services/download_manager.dart';
 import '../../services/update_service.dart';
 import '../widgets/thread_glass.dart';
@@ -212,11 +212,9 @@ class _UpdateSheetState extends State<UpdateSheet> {
                       _sectionTitle(scheme, '更新说明'),
                       const Spacer(),
                       TextButton(
-                        onPressed: () => launchUrl(
-                          Uri.parse(
-                            'https://github.com/${UpdateService.repo}/releases/tag/${widget.release.tag}',
-                          ),
-                          mode: LaunchMode.externalApplication,
+                        onPressed: () => UrlOpener.openExternal(
+                          context,
+                          'https://github.com/${UpdateService.repo}/releases/tag/${widget.release.tag}',
                         ),
                         style: TextButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),

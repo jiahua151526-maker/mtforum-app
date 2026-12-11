@@ -139,18 +139,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (didPop) return;
     // 子页面由 Navigator 正常返回；只有根页面拦截系统返回手势。
     //
-    // 注意：这里不能直接 return。系统返回事件派发到根 PopScope 时，
-    // 「栈上还有没有子页面」必须在按下这一刻现算，而且要把 pop 真正转交
-    // 出去——只 return 等于把这颗返回键吞掉。以前就是这么写的，
-    // 表现为：详情页点开内置浏览器后，返回箭头/手势要连按好几次，
-    // 或者干脆退不动。
+    // 以前这里只写了一句 `if (canPop) return;`——看着像「交给子页面处理」，
+    // 实际上是把这颗返回键直接吞掉：事件已经派发到根 PopScope 了，
+    // 再 return 不会有人替你转交。表现就是详情页里点开网址后，
+    // 返回箭头/手势连按好几次才有反应，或者干脆退不动。
     final navigator = Navigator.of(context);
     if (navigator.canPop()) {
-      // 用 pop 而不是 maybePop：要的就是「确定性地退一层」。
-      // maybePop 会把决定权再抛给子页面的 PopScope，子页面若也是
-      // canPop:false 就会二次回调，一路退到首页才停——用户看到的是
-      // 「从网址退回去，直接回到了列表，帖子详情没了」。
-      navigator.pop();
+      // 用 maybePop 而不是 pop：根这一层不该替子页面做决定。
+      // 内置浏览器页/播放器页自己也有 PopScope(canPop:false)，
+      // 它们需要先退 WebView 历史，退到底才真正关页面。
+      // 这里直接 pop 会绕过它们的 PopScope，一按就整页关掉。
+      unawaited(navigator.maybePop());
       return;
     }
     final now = DateTime.now();

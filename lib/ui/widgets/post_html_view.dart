@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:html/dom.dart' as dom;
-import 'package:url_launcher/url_launcher.dart';
 import 'package:html/parser.dart' as parser;
 
 import '../../core/app_config.dart';
@@ -12,6 +11,7 @@ import '../../core/forum_link.dart';
 import '../../core/http_session.dart';
 import '../../core/page_message.dart';
 import '../../core/video_link.dart';
+import '../../core/url_opener.dart';
 import '../../state/app_state.dart';
 import '../pages/board_threads_page.dart';
 import '../pages/image_viewer_page.dart';
@@ -525,9 +525,7 @@ class _PostHtmlViewState extends State<PostHtmlView> {
   }
 
   Future<void> _openInBrowser(String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    await UrlOpener.openExternal(context, url);
   }
 
   /// 从「视频演示：https://…」里取出前半句说明，作为卡片标题。
@@ -1496,7 +1494,11 @@ class _PostHtmlViewState extends State<PostHtmlView> {
         if (href.isEmpty || href.startsWith('javascript')) {
           return _inlineChildren(context, node, style);
         }
-        final url = _resolveHref(href);
+        // Discuz 模板有时候把 href 写残（`href="56"`、`href="/56"`），
+        // 而锚文本仍是完整网址。这种情况下信锚文本，否则会拼出一条
+        // 「bbs.binmt.cc/56」这种 404 死链——正是用户点开设计帖里的
+        // 56.al 直接撞 nginx 404 白页的来源。
+        final url = _resolveHref(href, anchorText: node.text);
         final recognizer = TapGestureRecognizer()
           ..onTap = () => _openLink(context, url);
         _recognizers.add(recognizer);
@@ -1558,7 +1560,7 @@ class _PostHtmlViewState extends State<PostHtmlView> {
         r'com|cn|net|org|cc|io|top|xyz|me|tv|info|biz|vip|club|site|app|dev|'
         r'co|ltd|wang|tech|online|store|fun|live|pro|ink|wiki|link|cloud|plus|'
         r'shop|art|design|blog|page|work|space|world|life|news|mobi|asia|'
-        r'tw|hk|jp|kr|us|uk|de|ru';
+        r'tw|hk|jp|kr|us|uk|de|ru|al';
     final pattern = RegExp(
       '(?:https?://$urlChars+)'
       '|(?:www\\.$urlChars+)'
@@ -1615,19 +1617,22 @@ class _PostHtmlViewState extends State<PostHtmlView> {
     return spans;
   }
 
+  /// 裸域名的形状：至少一个点 + 顶级域，允许端口和路径后缀。
+  static final RegExp _bareHostPattern = RegExp(
+    r'^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)',
+    caseSensitive: false,
+  );
+
   /// 把 `<a href>` 归一成绝对地址。
   ///
   /// Discuz 的移动模板偶尔吐出不带协议头的 `href="56.al"`、甚至只剩
   /// `href="56"` 这类残缺值。以前一律走 [AppConfig.uri]，把它们当站内
   /// 相对路径拼到 `https://bbs.binmt.cc/` 后面——于是点设计帖里的
   /// 「https://56.al」实际打开的是 `bbs.binmt.cc/56`，一个 nginx 404 白页。
-  /// 这里先认域名再决定是不是站内路径。
-  static final RegExp _bareHostPattern = RegExp(
-    r'^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)',
-    caseSensitive: false,
-  );
-
-  String _resolveHref(String raw) {
+  ///
+  /// [anchorText] 是锚文本。href 明显是残缺值（没有点号、或是一串纯数字）
+  /// 而锚文本本身是完整网址时，以锚文本为准——那才是作者真正想让人点的地址。
+  String _resolveHref(String raw, {String? anchorText}) {
     final href = raw.trim().replaceAll('&amp;', '&');
     if (href.isEmpty) return AppConfig.base;
     if (href.startsWith('//')) return 'https:$href';
@@ -1636,6 +1641,20 @@ class _PostHtmlViewState extends State<PostHtmlView> {
       return href;
     }
     if (_bareHostPattern.hasMatch(href)) return 'https://$href';
+
+    // href 是个残缺值（纯数字 / 单个单词，没有点号），说明模板写坏了。
+    // 这时回头看看锚文本能不能救。
+    final looksBroken = !href.contains('.');
+    if (looksBroken) {
+      final text = (anchorText ?? '').trim().replaceAll('&amp;', '&');
+      if (text.isNotEmpty) {
+        if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(text)) return text;
+        if (_bareHostPattern.hasMatch(text)) return 'https://$text';
+      }
+      // 锚文本也救不了，就别硬拼成站内路径了——那必然 404。
+      // 交给调用方，让它按「无法识别的链接」提示用户。
+      return href;
+    }
     return AppConfig.uri(href).toString();
   }
 
@@ -1696,6 +1715,15 @@ class _PostHtmlViewState extends State<PostHtmlView> {
       }
     }
     if (!context.mounted) return;
+    // _resolveHref 在 href 残缺、锚文本也救不了时会原样返回那个残值
+    // （比如「56」）。这种地址拼不出合法 URL，直接丢给内置浏览器
+    // 只会得到一张 404 白页 + 退不出去的界面，不如当场说明。
+    final parsed = Uri.tryParse(url);
+    if (parsed == null || parsed.host.isEmpty) {
+      ScaffoldMessenger.maybeOf(context)
+        ?..showSnackBar(SnackBar(content: Text('链接不完整，无法打开：$url')));
+      return;
+    }
     Navigator.of(context)
         .push(appRoute(builder: (_) => InternalBrowserPage(url: url)));
   }

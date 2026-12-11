@@ -2,11 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:in_app_webview_flutter/flutter_inappwebview.dart';
 
 import '../../core/app_config.dart';
 import '../../core/http_session.dart';
+import '../../core/url_opener.dart';
 import '../../services/download_manager.dart';
 import 'download_manager_page.dart';
 import '../navigation/app_routes.dart';
@@ -52,7 +52,8 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
         ],
       ),
     );
-    if (confirmed == true) await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (confirmed != true || !mounted) return;
+    await UrlOpener.openExternal(context, _url);
   }
 
   Future<void> _downloadCurrentPage() async {
@@ -130,24 +131,37 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
         canGoBack = false;
       }
       if (canGoBack) {
-        await controller.goBack();
-        // goBack() 只保证「已把后退指令发给 WebView」，不保证导航完成。
-        // 立刻 getUrl() 常读到旧地址，导致 about:blank 判断漏掉、
-        // 用户被留在白屏上再也退不出去。给一层落地窗口再判断。
-        var landed = '';
-        for (var i = 0; i < 6; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
+        // 先记下当前地址，退完等它真的变了再判断落地结果。
+        var before = '';
+        try {
+          before = (await controller.getUrl())?.toString() ?? '';
+        } catch (_) {
+          before = '';
+        }
+        try {
+          await controller.goBack();
+        } catch (_) {
+          if (mounted) Navigator.of(context).pop();
+          return;
+        }
+        // goBack() 只保证「指令已交给 WebView」，不保证导航完成。
+        // 立刻 getUrl() 读到的是旧地址，会让 about:blank 判断失效。
+        var landed = before;
+        for (var i = 0; i < 8; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
           if (!mounted) return;
           try {
-            landed = (await controller.getUrl())?.toString() ?? '';
+            landed = (await controller.getUrl())?.toString() ?? landed;
           } catch (_) {
-            landed = '';
+            // 读不到就沿用上一次的结果，别把 landed 清空。
           }
-          if (landed.isNotEmpty) break;
+          if (landed.isNotEmpty && landed != before) break;
         }
         if (!mounted) return;
         // about:blank 是 WebView 的空起点，不是用户想看的页面。
         // 退到这儿等于白屏，直接关页面才算真正「退出去」。
+        // 只有确认读到 about: 才这么判——读不到地址时宁可停在这一页，
+        // 也不能凭空把页面关掉。
         if (landed.startsWith('about:')) {
           Navigator.of(context).pop();
         }
@@ -321,11 +335,16 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
               return null;
             },
             shouldOverrideUrlLoading: (controller, action) async {
-              final uri = Uri.tryParse(action.request.url?.toString() ?? '');
+              final raw = action.request.url?.toString() ?? '';
+              final uri = Uri.tryParse(raw);
               if (uri == null) return NavigationActionPolicy.CANCEL;
-              if (uri.scheme == 'http' || uri.scheme == 'https' || uri.scheme == 'about' || uri.scheme == 'data') {
-                return NavigationActionPolicy.ALLOW;
-              }
+              const inWeb = {'http', 'https', 'about', 'data', 'blob', 'file'};
+              if (inWeb.contains(uri.scheme)) return NavigationActionPolicy.ALLOW;
+              // 非 http 协议（tel: / mailto: / intent: / weixin: / alipays: …）
+              // 以前一律 CANCEL，等于把这些链接吞掉——用户点「打电话」
+              // 「在云盘 App 打开」毫无反应，又退不出这个页面，体感就是死界面。
+              // 这里交给系统处理，WebView 侧取消导航。
+              unawaited(UrlOpener.openExternal(context, raw));
               return NavigationActionPolicy.CANCEL;
             },
           ),

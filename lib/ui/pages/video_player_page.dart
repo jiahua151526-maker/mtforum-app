@@ -3,10 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:in_app_webview_flutter/flutter_inappwebview.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_config.dart';
 import '../../core/video_link.dart';
+import '../../core/url_opener.dart';
 
 /// 应用内视频播放页。
 ///
@@ -25,6 +25,7 @@ class VideoPlayerPage extends StatefulWidget {
 class _VideoPlayerPageState extends State<VideoPlayerPage> {
   int _progress = 0;
   String? _error;
+  InAppWebViewController? _controller;
 
   /// 播放器页面用移动端 Chrome UA：论坛自定义 UA 会被视频站当成爬虫挡掉。
   static const String _playerUserAgent =
@@ -48,9 +49,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   }
 
   Future<void> _openExternal() async {
-    final uri = Uri.tryParse(widget.video.url);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    await UrlOpener.openExternal(context, widget.video.url);
   }
 
   /// 底栏展示的来源，用原始链接而不是 iframe 播放器地址。
@@ -69,6 +68,46 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      // 播放器里点进站外页面（B站投稿页、播放失败落地页）之后，
+      // 返回键必须先退网页再退页面。原来没有这层，一按返回整页关掉，
+      // 用户想退一层反而直接回到帖子。
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        unawaited(_back());
+      },
+      child: _buildScaffold(context),
+    );
+  }
+
+  /// 先退 WebView 历史，退不出去才关页面。
+  ///
+  /// 这里现问 WebView，不维护 canGoBack 镜像——镜像在 History API
+  /// 跳转时不刷新，会失同步。和内置浏览器页同一套处理。
+  Future<void> _back() async {
+    if (!mounted) return;
+    final controller = _controller;
+    if (controller != null) {
+      var canGoBack = false;
+      try {
+        canGoBack = await controller.canGoBack();
+      } catch (_) {
+        canGoBack = false;
+      }
+      if (canGoBack) {
+        try {
+          await controller.goBack();
+        } catch (_) {
+          // 退失败就直接关页面，别把用户卡在播放器上。
+        }
+        return;
+      }
+    }
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -109,6 +148,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       return InAppWebView(
         initialSettings: _settings(),
         onWebViewCreated: (controller) async {
+          _controller = controller;
           await controller.loadData(
             data: _directHtml(video.playUrl),
             mimeType: 'text/html',
@@ -125,6 +165,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
         headers: {'User-Agent': _playerUserAgent},
       ),
       initialSettings: _settings(),
+      onWebViewCreated: (controller) {
+        _controller = controller;
+      },
       onProgressChanged: _onProgress,
       onReceivedHttpError: (controller, request, response) {
         final status = response.statusCode ?? 0;

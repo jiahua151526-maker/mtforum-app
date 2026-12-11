@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_config.dart';
+import '../../core/url_opener.dart';
 import '../widgets/glass_app_bar.dart';
 import 'update_sheet.dart';
 
@@ -24,7 +24,7 @@ class _AboutPageState extends State<AboutPage> {
   bool _checking = false;
 
   Future<void> _open(String url) async {
-    await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    await UrlOpener.openExternal(context, url);
   }
 
   Future<void> _checkUpdate() async {

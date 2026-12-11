@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_config.dart';
 import '../../core/block_list.dart';
 import '../../core/http_session.dart';
+import '../../core/url_opener.dart';
 import '../../data/forum_repository.dart';
 import '../../data/models.dart';
 import '../../state/app_state.dart';
@@ -203,9 +203,9 @@ class _UserPageState extends State<UserPage> {
           actions: [
             IconButton(
               tooltip: '在浏览器打开',
-              onPressed: () => launchUrl(
-                AppConfig.uri('home.php', {'mod': 'space', 'uid': '${widget.uid}', 'do': 'profile', 'mobile': '2'}),
-                mode: LaunchMode.externalApplication,
+              onPressed: () => UrlOpener.openExternal(
+                context,
+                AppConfig.uri('home.php', {'mod': 'space', 'uid': '${widget.uid}', 'do': 'profile', 'mobile': '2'}).toString(),
               ),
               icon: const Icon(Icons.open_in_browser_rounded),
             ),
