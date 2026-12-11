@@ -131,18 +131,25 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
       }
       if (canGoBack) {
         await controller.goBack();
-        // 退回去的若只是 about:blank 这类空白历史页，直接关掉页面，
-        // 否则用户会卡在一张白屏上，再按返回才出得去。
+        // goBack() 只保证「已把后退指令发给 WebView」，不保证导航完成。
+        // 立刻 getUrl() 常读到旧地址，导致 about:blank 判断漏掉、
+        // 用户被留在白屏上再也退不出去。给一层落地窗口再判断。
         var landed = '';
-        try {
-          landed = (await controller.getUrl())?.toString() ?? '';
-        } catch (_) {
-          landed = '';
+        for (var i = 0; i < 6; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          if (!mounted) return;
+          try {
+            landed = (await controller.getUrl())?.toString() ?? '';
+          } catch (_) {
+            landed = '';
+          }
+          if (landed.isNotEmpty) break;
         }
         if (!mounted) return;
+        // about:blank 是 WebView 的空起点，不是用户想看的页面。
+        // 退到这儿等于白屏，直接关页面才算真正「退出去」。
         if (landed.startsWith('about:')) {
           Navigator.of(context).pop();
-          return;
         }
         return;
       }
