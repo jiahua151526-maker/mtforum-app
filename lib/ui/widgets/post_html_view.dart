@@ -1721,7 +1721,7 @@ class _PostHtmlViewState extends State<PostHtmlView> {
     final parsed = Uri.tryParse(url);
     if (parsed == null || parsed.host.isEmpty) {
       ScaffoldMessenger.maybeOf(context)
-        ?..showSnackBar(SnackBar(content: Text('链接不完整，无法打开：$url')));
+          ?.showSnackBar(SnackBar(content: Text('链接不完整，无法打开：$url')));
       return;
     }
     Navigator.of(context)

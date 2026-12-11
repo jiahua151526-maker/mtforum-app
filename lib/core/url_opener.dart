@@ -23,9 +23,13 @@ class UrlOpener {
     BuildContext? context,
     String rawUrl,
   ) async {
+    // 先同步抓住 messenger。await 之后再碰 context 就会踩
+    // use_build_context_synchronously：页面可能在等待期间被关掉。
+    final messenger = context == null ? null : ScaffoldMessenger.maybeOf(context);
+
     final text = rawUrl.trim();
     if (text.isEmpty) {
-      _toast(context, '链接为空');
+      _toast(messenger, '链接为空');
       return false;
     }
     Uri? uri;
@@ -35,17 +39,17 @@ class UrlOpener {
       uri = null;
     }
     if (uri == null || uri.scheme.isEmpty) {
-      _toast(context, '无法识别的链接：$text');
+      _toast(messenger, '无法识别的链接：$text');
       return false;
     }
     try {
       final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (!ok) {
-        _toast(context, '没有应用能打开这个链接');
+        _toast(messenger, '没有应用能打开这个链接');
       }
       return ok;
     } catch (e) {
-      _toast(context, '打开失败：${_short(e)}');
+      _toast(messenger, '打开失败：${_short(e)}');
       return false;
     }
   }
@@ -57,9 +61,8 @@ class UrlOpener {
     return text.length > 80 ? '${text.substring(0, 80)}…' : text;
   }
 
-  static void _toast(BuildContext? context, String message) {
-    if (context == null || !context.mounted) return;
-    ScaffoldMessenger.maybeOf(context)
+  static void _toast(ScaffoldMessengerState? messenger, String message) {
+    messenger
       ?..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
   }
