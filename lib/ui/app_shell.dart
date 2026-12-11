@@ -138,7 +138,21 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _handleBack(bool didPop) {
     if (didPop) return;
     // 子页面由 Navigator 正常返回；只有根页面拦截系统返回手势。
-    if (Navigator.of(context).canPop()) return;
+    //
+    // 注意：这里不能直接 return。系统返回事件派发到根 PopScope 时，
+    // 「栈上还有没有子页面」必须在按下这一刻现算，而且要把 pop 真正转交
+    // 出去——只 return 等于把这颗返回键吞掉。以前就是这么写的，
+    // 表现为：详情页点开内置浏览器后，返回箭头/手势要连按好几次，
+    // 或者干脆退不动。
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) {
+      // 用 pop 而不是 maybePop：要的就是「确定性地退一层」。
+      // maybePop 会把决定权再抛给子页面的 PopScope，子页面若也是
+      // canPop:false 就会二次回调，一路退到首页才停——用户看到的是
+      // 「从网址退回去，直接回到了列表，帖子详情没了」。
+      navigator.pop();
+      return;
+    }
     final now = DateTime.now();
     final last = _lastBackPressedAt;
     if (last != null && now.difference(last) <= const Duration(seconds: 2)) {
@@ -185,7 +199,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: Navigator.of(context).canPop(),
+      // 固定 false，把系统返回事件无条件收进 onPopInvokedWithResult，
+      // 由 _handleBack 在按下的那一刻现算该退子页面还是退根页面。
+      //
+      // 早先写的是 `canPop: Navigator.of(context).canPop()`——那是 build
+      // 时的求值结果。push 子页面时 AppShell 不会 rebuild，这份快照永远
+      // 停在 false，于是子页面上按返回全被这里吃掉，返回手势彻底失效。
+      canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         _handleBack(didPop);
       },

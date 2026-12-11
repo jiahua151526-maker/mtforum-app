@@ -1496,7 +1496,7 @@ class _PostHtmlViewState extends State<PostHtmlView> {
         if (href.isEmpty || href.startsWith('javascript')) {
           return _inlineChildren(context, node, style);
         }
-        final url = AppConfig.uri(href).toString();
+        final url = _resolveHref(href);
         final recognizer = TapGestureRecognizer()
           ..onTap = () => _openLink(context, url);
         _recognizers.add(recognizer);
@@ -1613,6 +1613,30 @@ class _PostHtmlViewState extends State<PostHtmlView> {
       spans.add(TextSpan(text: text.substring(cursor), style: style));
     }
     return spans;
+  }
+
+  /// 把 `<a href>` 归一成绝对地址。
+  ///
+  /// Discuz 的移动模板偶尔吐出不带协议头的 `href="56.al"`、甚至只剩
+  /// `href="56"` 这类残缺值。以前一律走 [AppConfig.uri]，把它们当站内
+  /// 相对路径拼到 `https://bbs.binmt.cc/` 后面——于是点设计帖里的
+  /// 「https://56.al」实际打开的是 `bbs.binmt.cc/56`，一个 nginx 404 白页。
+  /// 这里先认域名再决定是不是站内路径。
+  static final RegExp _bareHostPattern = RegExp(
+    r'^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)',
+    caseSensitive: false,
+  );
+
+  String _resolveHref(String raw) {
+    final href = raw.trim().replaceAll('&amp;', '&');
+    if (href.isEmpty) return AppConfig.base;
+    if (href.startsWith('//')) return 'https:$href';
+    if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(href)) {
+      // 已经带协议（http/https/mailto/tel…），原样交给路由判断。
+      return href;
+    }
+    if (_bareHostPattern.hasMatch(href)) return 'https://$href';
+    return AppConfig.uri(href).toString();
   }
 
   List<InlineSpan> _inlineChildren(

@@ -28,15 +28,8 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
   String _title = '正在加载…';
   int _progress = 0;
   bool _loading = true;
+  String? _errorText;
   final Set<String> _activeDownloads = <String>{};
-
-  /// 网页自己还能不能后退一层。
-  ///
-  /// 系统的返回手势（含预测性返回）在 PopScope 上是同步决策的，而
-  /// `canGoBack()` 是异步的，所以这里维护一份镜像：每次页面加载完刷新。
-  /// 不这么做的话，手势一滑就把整个浏览器页关掉，站内点进去的三四层链接
-  /// 全丢，得重新打开。
-  bool _canGoBack = false;
 
   @override
   void initState() {
@@ -126,30 +119,49 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
   }
 
   Future<void> _back() async {
+    if (!mounted) return;
     final controller = _controller;
-    if (controller != null && await controller.canGoBack()) {
-      await controller.goBack();
-      await _refreshBackState();
-    } else if (mounted) {
-      Navigator.pop(context);
+    if (controller != null) {
+      // 每次按下都现查，不信缓存。缓存一旦失同步就会变成「退不动」。
+      var canGoBack = false;
+      try {
+        canGoBack = await controller.canGoBack();
+      } catch (_) {
+        canGoBack = false;
+      }
+      if (canGoBack) {
+        await controller.goBack();
+        // 退回去的若只是 about:blank 这类空白历史页，直接关掉页面，
+        // 否则用户会卡在一张白屏上，再按返回才出得去。
+        var landed = '';
+        try {
+          landed = (await controller.getUrl())?.toString() ?? '';
+        } catch (_) {
+          landed = '';
+        }
+        if (!mounted) return;
+        if (landed.startsWith('about:')) {
+          Navigator.of(context).pop();
+          return;
+        }
+        return;
+      }
     }
-  }
-
-  /// 把 WebView 的后退能力同步到 [_canGoBack]。
-  Future<void> _refreshBackState() async {
-    final controller = _controller;
-    if (controller == null) return;
-    final canGoBack = await controller.canGoBack();
-    if (!mounted || canGoBack == _canGoBack) return;
-    setState(() => _canGoBack = canGoBack);
+    if (mounted) Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      // 能后退网页就先退网页，退到底了才关这个页面。这样系统返回手势、
-      // 预测性返回的预览、标题栏左上角那颗箭头，三者走的是同一套判断。
-      canPop: !_canGoBack,
+      // 永远固定 false，把返回事件一律交给 _back 处理。
+      //
+      // 原来写的是 `canPop: !_canGoBack`，而 _canGoBack 是 WebView 历史栈
+      // 的一份镜像，只在 onLoadStop 里刷新。站点用 History API 做站内路由
+      // 时压根不触发 onLoadStop，镜像就停在旧值；跳转途中按返回同理。
+      // 结果是返回键时灵时不灵——用户侧看到的就是「进了详情里的网址就退不出来」。
+      //
+      // 现在不吃任何镜像：按下那一刻现问 WebView，问不到就关页面。
+      canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
         unawaited(_back());
@@ -193,6 +205,26 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
       ),
       body: Column(children: [
         if (_loading) LinearProgressIndicator(value: _progress == 0 ? null : _progress / 100, minHeight: 2),
+        if (_errorText != null)
+          // 加载失败/404 时给一条明确的回退通道。
+          // 之前这里没有任何提示，白屏全靠用户自己摸返回键，
+          // 而返回键又被上层的 PopScope 吃掉，等于彻底锁死。
+          Material(
+            color: Theme.of(context).colorScheme.errorContainer,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+              child: Row(children: [
+                Expanded(
+                  child: Text(
+                    _errorText!,
+                    style: TextStyle(color: Theme.of(context).colorScheme.onErrorContainer, fontSize: 12),
+                  ),
+                ),
+                TextButton(onPressed: () => _controller?.reload(), child: const Text('重试')),
+                TextButton(onPressed: _back, child: const Text('返回')),
+              ]),
+            ),
+          ),
         Expanded(
           child: InAppWebView(
             initialUrlRequest: URLRequest(
@@ -228,8 +260,38 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
                   _url = url?.toString() ?? _url;
                   _loading = true;
                   _progress = 0;
+                  _errorText = null;
                 });
               }
+            },
+            // 历史栈一变就刷新顶栏显示。这里不再维护 canGoBack 镜像，
+            // _back() 每次按下都直接问 WebView，避免镜像失同步。
+            onUpdateVisitedHistory: (controller, url, isReload) {
+              final next = url?.toString();
+              if (!mounted || next == null || next == _url) return;
+              setState(() => _url = next);
+            },
+            onReceivedHttpError: (controller, request, response) {
+              // 主框架 4xx/5xx（典型是设计帖里那种死链 404）也要有出口，
+              // 否则用户看到白页只会狂按返回。
+              if (request.isForMainFrame == false) return;
+              final code = response.statusCode ?? 0;
+              if (code < 400) return;
+              if (!mounted) return;
+              setState(() {
+                _loading = false;
+                _progress = 100;
+                _errorText = 'HTTP $code\n${response.reasonPhrase ?? ''}'.trim();
+              });
+            },
+            onReceivedError: (controller, request, error) {
+              if (request.isForMainFrame == false) return;
+              if (!mounted) return;
+              setState(() {
+                _loading = false;
+                _progress = 100;
+                _errorText = error.description;
+              });
             },
             onLoadStop: (controller, url) async {
               final title = await controller.getTitle();
@@ -241,8 +303,6 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
                   _progress = 100;
                 });
               }
-              // 加载完成后才知道这页之后还能不能退，同步给 PopScope。
-              await _refreshBackState();
             },
             onDownloadStarting: (controller, request) async {
               unawaited(_startDownload(
