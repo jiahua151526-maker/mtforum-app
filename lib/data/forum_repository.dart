@@ -4188,7 +4188,13 @@ class ForumRepository {
         '');
     // 上面那串 class 是桌面模板的写法，触屏模板经常把时间直接铺在行里
     // （裸 <span>、甚至只有纯文本），按 class 找必然落空——实测 27 条提醒
-    // 的 time 全是空串。这里补一层正则兜底，从整行文本里抠时间。
+    // 的 time 全是空串。这里补一层正则兜底。
+    //
+    // 兜底要从整行（row）取，不能用 body：提醒正文只是行内一小块，
+    // 时间挂在行尾、在 body 之外，从 body 里找永远找不到。
+    if (time.isEmpty) {
+      time = _noticeTimeFromText(_clean(row.text));
+    }
     if (time.isEmpty) {
       time = _noticeTimeFromText(raw);
     }
