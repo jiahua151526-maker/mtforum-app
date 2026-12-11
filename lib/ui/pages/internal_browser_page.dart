@@ -34,6 +34,9 @@ class _InternalBrowserPageState extends State<InternalBrowserPage> {
   /// 本页累计按了几次返回。超过阈值就直接关页面，兜住异步链路卡死。
   int _backAttempts = 0;
 
+  /// 返回正在处理中，挡掉 400ms 等待窗口里的连击。
+  bool _backBusy = false;
+
   @override
   void initState() {
     super.initState();
