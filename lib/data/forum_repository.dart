@@ -422,11 +422,14 @@ class ForumRepository {
   ///
   /// 第 1 页正常正序时首条就是主题正文，直接用它最准。其余情况
   /// （第 2 页及以后、倒序、按作者筛选）列表里没有主题正文，
-  /// 只能从页面顶部的主题信息区取——Discuz 触屏模板在 `#thread_subject`
-  /// 附近会给出作者链接，桌面模板则在 `h1` 后的作者块。
+  /// 只能从页面顶部的主题信息区取。
   ///
-  /// 取不到就返回空串，不回退到「第一个回帖人」：错误的值比空值更害人，
-  /// 空值调用方还能自己判断。
+  /// 注意别贪「第一个 uid= 链接」：页面顶部导航里就有「关注」「我的」
+  /// 这类带 uid 的入口，实测第 2 页直接返回了 author="关注"。
+  /// 所以每个候选节点都必须校验它看起来像主题标题块（同时含有
+  /// 时间或作者链接），否则跳过。
+  ///
+  /// 取不到就返回空串，不回退到「第一个回帖人」：错误的值比空值更害人。
   static ({String author, String time}) _threadOpenerOf(
     Document doc, {
     required List<ForumPost> posts,
@@ -440,22 +443,30 @@ class ForumRepository {
       '.comiis_ptit',
       '.thread_title',
       '.comiis_threadtitle',
+      '.threadtitle',
       'h1',
       'h2',
     ];
+    // 导航栏里常见的假作者名，命中了也不算数。
+    const navNoise = <String>{'关注', '我的', '消息', '首页', '退出', '登录', '注册'};
     for (final selector in authorSelectors) {
-      final node = doc.querySelector(selector);
-      if (node == null) continue;
-      final author = _clean(
-        node.querySelector('a[href*="uid="]')?.text ??
-            node.attributes['data-author'] ??
-            '',
-      );
-      if (author.isEmpty) continue;
-      final time = _clean(
-        node.querySelector('time, .xg1, .by, .comiis_time')?.text ?? '',
-      );
-      return (author: author, time: time);
+      for (final node in doc.querySelectorAll(selector)) {
+        final link = node.querySelector('a[href*="uid="]');
+        if (link == null) continue;
+        final author = _clean(link.text);
+        if (author.isEmpty || navNoise.contains(author)) continue;
+        // 标题块里作者名一般紧跟时间；没有时间字段时至少有「发表于」之类的引导词。
+        final blockText = _clean(node.text);
+        final hasTime = RegExp(r'\d{4}-\d{1,2}-\d{1,2}|\d+\s*(?:小时|分钟|天)前|发表于')
+            .hasMatch(blockText);
+        if (!hasTime && author.length > 20) continue;
+        final time = _clean(
+          node.querySelector('time, .xg1, .by, .comiis_time')?.text ??
+              RegExp(r'\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?').firstMatch(blockText)?.group(0) ??
+              '',
+        );
+        return (author: author, time: time);
+      }
     }
     // 主题信息区结构又变了的话，退一步读 <meta name="author">。
     final metaAuthor = _clean(
@@ -4069,6 +4080,16 @@ class ForumRepository {
       for (final row in rows) {
         final item = _buildNotice(row, view: view);
         if (item == null) continue;
+        // 导航项兜底过滤。
+        //
+        // 触屏提醒页顶部有一排「我的帖子 / 我的粉丝 / 系统提醒」入口，
+        // 结构和提醒条目几乎一样（都是带 uid 链接的 li）。它们没有时间、
+        // 没有正文，目标只是一个人主页——真正的用户提醒（有人关注你）
+        // 一定带时间或正文。两个都没有就当导航项丢掉。
+        final looksLikeNav = item.time.isEmpty &&
+            item.text.isEmpty &&
+            item.target == NoticeTarget.user;
+        if (looksLikeNav) continue;
         final key = '${item.target.name}|${item.tid}|${item.uid}|${item.title}|${item.time}';
         if (!seen.add(key)) continue;
         items.add(item);
@@ -4089,11 +4110,11 @@ class ForumRepository {
       '.comiis_notice li',
       '.comiis_notice dl',
       '.comiis_notice_list li',
-      '.notice li',
-      '.notice_list li',
-      '.space_notice li',
+      // `.notice li` / `.space_notice li` / `.comiis_uitem` 已经被删掉：
+      // 它们在触屏模板上同时命中了页面顶部的导航条目，于是「我的粉丝」
+      // 这种带 uid 的导航链接被当成了一条提醒，混进列表里——
+      // 实测整页只剩这一条假提醒，真实通知反而一条没有。
       '.noticeitem',
-      '.comiis_uitem',
     ];
     final rows = <Element>[];
     for (final selector in rowSelectors) {
