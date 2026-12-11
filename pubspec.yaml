@@ -1,7 +1,7 @@
 name: mt_forum
 description: "MT论坛原生客户端"
 publish_to: 'none'
-version: 2.9.3+2147000170
+version: 2.9.4+2147000171
 environment:
   sdk: ^3.13.7
 
