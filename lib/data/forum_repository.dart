@@ -4069,6 +4069,11 @@ class ForumRepository {
   static const Set<String> _noticeNavLabels = <String>{
     '消息', '我的消息', '私信', '短消息', '提醒', '我的提醒', '全部提醒',
     '我的帖子', '坛友互动', '系统提醒', '应用提醒', '设为已读',
+    // 触屏提醒页顶部的分类导航。它们本身指向个人主页（带 uid），
+    // 结构和真实条目几乎一样，会混进列表里——实测整页只剩「我的粉丝」
+    // 一条，真实通知反而一条没有。真实提醒的标题一定带人称动词
+    // （「XX 关注了您」），不会只有这两个字。
+    '我的粉丝', '我的关注', '我的好友', '我的收藏', '我的主题', '我的回复',
   };
 
   List<NoticeItem> _parseNoticeRows(String html, {required String view}) {
@@ -4080,16 +4085,6 @@ class ForumRepository {
       for (final row in rows) {
         final item = _buildNotice(row, view: view);
         if (item == null) continue;
-        // 导航项兜底过滤。
-        //
-        // 触屏提醒页顶部有一排「我的帖子 / 我的粉丝 / 系统提醒」入口，
-        // 结构和提醒条目几乎一样（都是带 uid 链接的 li）。它们没有时间、
-        // 没有正文，目标只是一个人主页——真正的用户提醒（有人关注你）
-        // 一定带时间或正文。两个都没有就当导航项丢掉。
-        final looksLikeNav = item.time.isEmpty &&
-            item.text.isEmpty &&
-            item.target == NoticeTarget.user;
-        if (looksLikeNav) continue;
         final key = '${item.target.name}|${item.tid}|${item.uid}|${item.title}|${item.time}';
         if (!seen.add(key)) continue;
         items.add(item);
@@ -4110,11 +4105,11 @@ class ForumRepository {
       '.comiis_notice li',
       '.comiis_notice dl',
       '.comiis_notice_list li',
-      // `.notice li` / `.space_notice li` / `.comiis_uitem` 已经被删掉：
-      // 它们在触屏模板上同时命中了页面顶部的导航条目，于是「我的粉丝」
-      // 这种带 uid 的导航链接被当成了一条提醒，混进列表里——
-      // 实测整页只剩这一条假提醒，真实通知反而一条没有。
+      '.notice li',
+      '.notice_list li',
+      '.space_notice li',
       '.noticeitem',
+      '.comiis_uitem',
     ];
     final rows = <Element>[];
     for (final selector in rowSelectors) {
@@ -4244,9 +4239,13 @@ class ForumRepository {
     title = _stripNoticeNoise(title);
     if (title.isEmpty) title = raw;
 
-    // 频道导航（消息 / 我的帖子 / 系统提醒…）既没有正文也没有具体目标，
-    // 出现在列表里会让整页只剩一个「消息」入口，点击还会跳去私信列表。
-    if (_noticeNavLabels.contains(title) && tid <= 0 && uid <= 0 && pmUid <= 0) {
+    // 分类导航（消息 / 我的帖子 / 我的粉丝…）既没有正文也没有具体目标，
+    // 出现在列表里会让整页只剩一个导航入口，点击还会跳去别处。
+    //
+    // 判断只看标题：导航项的标题就是分类名本身，而真实提醒一定带人称
+    // 或动作（「XX 关注了您」「您的主题被回复」）。早先还要求
+    // uid<=0，但导航项恰恰带着自己的 uid，于是永远漏过来。
+    if (_noticeNavLabels.contains(title)) {
       return null;
     }
 
